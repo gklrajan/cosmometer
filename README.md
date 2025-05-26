@@ -96,4 +96,3 @@ Cosmometer is released under the MIT License, making it open for anyone to use, 
 
 ## Credits
 Developed by Gokul Rajan as an open-source cosmic event detection tool.
-
