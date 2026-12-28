@@ -43,6 +43,7 @@ def detect_particle_events(images, threshold_matrix, hot_pixel_thresh=0.01, dura
     event_list = []
     activation_count = np.zeros((height, width), dtype=np.uint32)
     active_duration = np.zeros((height, width), dtype=np.uint32)
+    max_active_duration = np.zeros((height, width), dtype=np.uint32)
 
     # Analyze frame differences
     for i in tqdm(range(num_frames), desc="Processing frames"):
@@ -50,47 +51,56 @@ def detect_particle_events(images, threshold_matrix, hot_pixel_thresh=0.01, dura
         event_map += events.astype(np.uint32)
         activation_count += events  # Count how often each pixel is active
 
-        # Track consecutive activations
+        # Track consecutive activations across the entire stack
         active_duration[events] += 1
         active_duration[~events] = 0  # Reset if pixel turns off
+        np.maximum(max_active_duration, active_duration, out=max_active_duration)
 
         # Store detected events
         for y, x in zip(*np.where(events)):
             event_list.append((i, x, y))
 
-        # Streak detection: Require at least 3 connected pixels
+        # Streak detection: Require at least `streak_connectivity` connected pixels
         for y, x in zip(*np.where(events)):
             if np.sum(events[max(0, y-1):y+2, max(0, x-1):x+2]) >= streak_connectivity:
                 streak_map[i, y, x] = 1
 
-    # Hot pixel filtering: Remove pixels active in >1% of total frames
+    # Hot pixel filtering: Remove pixels active in >hot_pixel_thresh fraction of total frames
     hot_pixels = activation_count > (hot_pixel_thresh * num_frames)
-    event_map[hot_pixels] = 0
+    # Remove pixels that were ON for more than `duration_thresh` consecutive frames at any point
+    long_active_pixels = max_active_duration > duration_thresh
+    excluded_pixels = hot_pixels | long_active_pixels
 
-    # Remove pixels that were ON for more than `duration_thresh` consecutive frames
-    long_active_pixels = active_duration > duration_thresh
-    event_map[long_active_pixels] = 0
+    event_map[excluded_pixels] = 0
+    streak_map[:, excluded_pixels] = 0
+    event_list = [(i, x, y) for (i, x, y) in event_list if not excluded_pixels[y, x]]
 
     return event_map, hot_pixels, streak_map, event_list
 
 
 def compute_particle_flux(event_map, pixel_size_um, sensor_width_px, sensor_height_px, exposure_time_ms, num_frames, binning_factor=1):
-    """Computes cosmic particle flux per pixel and in real-world dimensions (if dimensions provided)."""
+    """Computes cosmic particle flux per pixel per day and per mm² per day (if dimensions provided)."""
+    if binning_factor <= 0:
+        raise ValueError("binning_factor must be positive")
+
     total_particle_events = np.sum(event_map)
-    exposure_time_s = (exposure_time_ms * num_frames) / 86400000 # * 1000 Convert ms to seconds -> changed to 86400000 per day
+    exposure_time_days = (exposure_time_ms * num_frames) / 86400000  # Convert ms to days
 
-    # Adjust sensor dimensions based on binning factor
-    sensor_width_px //= binning_factor
-    sensor_height_px //= binning_factor
-    pixel_size_um *= binning_factor  # Effective pixel size increases
+    if exposure_time_days <= 0:
+        return 0.0, (0.0 if (pixel_size_um and sensor_width_px and sensor_height_px) else None)
 
-    # Particle flux per pixel per second
-    particle_flux_per_pixel = total_particle_events / (sensor_width_px * sensor_height_px * exposure_time_s)
+    height_px, width_px = event_map.shape[:2]
+    eff_width_px = (sensor_width_px // binning_factor) if sensor_width_px else width_px
+    eff_height_px = (sensor_height_px // binning_factor) if sensor_height_px else height_px
+
+    # Particle flux per pixel per day
+    particle_flux_per_pixel = total_particle_events / (eff_width_px * eff_height_px * exposure_time_days)
 
     # Compute real-world particle flux (if dimensions are provided)
     if pixel_size_um and sensor_width_px and sensor_height_px:
-        sensor_area_mm2 = (pixel_size_um * sensor_width_px * pixel_size_um * sensor_height_px) / 1e6  # Convert um² to mm²
-        particle_flux_real_world = total_particle_events / (sensor_area_mm2 * exposure_time_s)  # Events per mm² per second
+        eff_pixel_size_um = pixel_size_um * binning_factor  # Effective pixel size increases
+        sensor_area_mm2 = (eff_pixel_size_um * eff_width_px * eff_pixel_size_um * eff_height_px) / 1e6  # Convert um² to mm²
+        particle_flux_real_world = total_particle_events / (sensor_area_mm2 * exposure_time_days)  # Events per mm² per day
     else:
         particle_flux_real_world = None  # Not computed if dimensions are unknown
 
@@ -109,8 +119,10 @@ def save_events_to_csv(event_list, output_csv):
 def compute_threshold_matrix(images, sample_fraction=0.05):
     """Computes the mean and standard deviation using a small fraction of frames to save memory."""
     num_frames = images.shape[0]
-    sample_size = max(100, int(num_frames * sample_fraction))  # At least 100 frames
-    
+    if num_frames == 0:
+        raise ValueError("Cannot compute threshold matrix from an empty image stack")
+    sample_size = min(num_frames, max(100, int(num_frames * sample_fraction)))  # Up to all frames
+
     sampled_indices = np.random.choice(num_frames, sample_size, replace=False)  # Randomly pick frames
     sampled_images = images[sampled_indices]  # Subset of frames
     
@@ -135,7 +147,7 @@ def plot_results(event_map, hot_pixels, streak_map, event_list):
 
     # Streak visualization: y on color bar, time on x-axis
     if np.any(streak_map):
-        streak_y, streak_x, streak_t = np.where(streak_map)
+        streak_t, streak_y, streak_x = np.where(streak_map)
         plt.figure(figsize=(10, 5))
         plt.scatter(streak_t, streak_x, c=streak_y, cmap='plasma', marker='o', alpha=0.5)
         plt.xlabel("Frame Number")
